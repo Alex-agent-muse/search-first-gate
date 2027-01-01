@@ -12,15 +12,17 @@ import argparse
 import hashlib
 import json
 import os
+import fcntl
 import re
+import secrets
 import sys
 import tempfile
 import unicodedata
 from datetime import datetime
 
 MIN_EXCERPT = 8          # 归一化后摘录最少字符，防 "ok" 凑数
-SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+LABEL_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
 def state_dir():
@@ -34,7 +36,11 @@ def now_iso():
 
 
 def norm(s):
-    return " ".join(unicodedata.normalize("NFKC", s or "").split())
+    if not isinstance(s, str):
+        return ""
+    s = "".join(c for c in unicodedata.normalize("NFKC", s)
+                if unicodedata.category(c) not in ("Cf", "Cc"))
+    return " ".join(s.split())
 
 
 def esc(s):
@@ -53,7 +59,7 @@ def ensure_dir(d):
 
 
 def session_path(sid):
-    if not SESSION_RE.match(sid or "") or ".." in sid:
+    if not SESSION_RE.fullmatch(sid or "") or ".." in sid:
         raise GateError(f"非法 session id: {esc(sid)}")
     return os.path.join(state_dir(), sid + ".json")
 
@@ -85,11 +91,13 @@ def load_session(sid):
     if not isinstance(data, dict) or not isinstance(data.get("question"), str) \
             or not isinstance(data.get("searches"), list):
         raise GateError(f"session 结构错误: {p}")
+    if data.get("id") != sid:
+        raise GateError(f"session 文件内 id 与文件名不一致: {p}")
     return data
 
 
-def save_session(data):
-    atomic_write(session_path(data["id"]),
+def save_session(data, sid=None):
+    atomic_write(session_path(sid or data["id"]),
                  json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
@@ -100,13 +108,41 @@ def validate_record(rec):
     for k in ("query", "source", "excerpt"):
         if not isinstance(rec.get(k), str) or not norm(rec[k]):
             return f"{k} 为空"
-    if len(norm(rec["excerpt"])) < MIN_EXCERPT:
+    ex = norm(rec["excerpt"])
+    if len(ex) < MIN_EXCERPT:
         return f"excerpt 归一化后不足 {MIN_EXCERPT} 字符"
+    if sum(c.isalnum() for c in ex) < 4:
+        return "excerpt 字母数字/汉字不足 4 个（疑似凑数）"
+    if ex == norm(rec["query"]):
+        return "excerpt 与 query 相同（疑似凑数）"
     return None
 
 
 def valid_records(searches):
-    return [r for r in searches if validate_record(r) is None]
+    seen, out = set(), []
+    for r in searches:
+        if validate_record(r) is not None:
+            continue
+        key = (norm(r["query"]), norm(r["source"]), norm(r["excerpt"]))
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
+class SessionLock:
+    """load->save 全程 flock，防并发 log 丢更新。"""
+    def __init__(self, sid):
+        ensure_dir(state_dir())
+        self.path = os.path.join(state_dir(), "." + sid + ".lock")
+        self.f = None
+    def __enter__(self):
+        self.f = open(self.path, "a+")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
 
 
 def audit_append(entry):
@@ -126,15 +162,25 @@ def cmd_ask(args):
         print("FAIL 问题为空，不登记", file=sys.stderr)
         return 1
     label = args.label or "q"
-    if not LABEL_RE.match(label):
+    if not LABEL_RE.fullmatch(label):
         raise GateError(f"label 只允许 [A-Za-z0-9._-]: {esc(label)}")
     ensure_dir(state_dir())
     ts = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
-    digest = hashlib.sha256((q + now_iso()).encode()).hexdigest()[:8]
-    sid = f"{ts}-{label}-{digest}"
-    data = {"id": sid, "question": args.question, "label": label,
-            "created_at": now_iso(), "status": "open", "searches": []}
-    save_session(data)
+    for _ in range(10):  # 随机后缀 + O_EXCL，防同秒同题覆盖
+        sid = f"{ts}-{label}-{secrets.token_hex(4)}"
+        data = {"id": sid, "question": args.question, "label": label,
+                "created_at": now_iso(), "status": "open", "searches": []}
+        try:
+            fd = os.open(session_path(sid), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            continue
+        except OSError as e:
+            raise GateError(f"session 创建失败: {e}")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        break
+    else:
+        raise GateError("session id 反复冲突，创建失败")
     print(f"session={sid}")
     print(f"question={esc(args.question)}")
     print("下一步: 先自己搜索/查源，再 log 记录，最后 check 放行。")
@@ -142,25 +188,27 @@ def cmd_ask(args):
 
 
 def cmd_log(args):
-    data = load_session(args.session)
     rec = {"query": args.query, "source": args.source,
            "excerpt": args.excerpt, "logged_at": now_iso()}
     err = validate_record(rec)
     if err:
         print(f"FAIL 记录不合规: {err}，未登记", file=sys.stderr)
         return 1
-    key = (norm(rec["query"]), norm(rec["source"]), norm(rec["excerpt"]))
-    for old in data["searches"]:
-        if isinstance(old, dict) and (norm(old.get("query", "")),
-                                      norm(old.get("source", "")),
-                                      norm(old.get("excerpt", ""))) == key:
-            print(f"duplicate 已有相同记录，不重复计数 (共 {len(valid_records(data['searches']))} 条)")
-            return 0
-    data["searches"].append(rec)
-    data["status"] = "open"   # 新增记录后旧 PASS 作废，须重新 check
-    save_session(data)
-    print(f"logged 共 {len(valid_records(data['searches']))} 条有效搜索记录")
-    return 0
+    session_path(args.session)  # 先校验 id 合法再建锁文件
+    with SessionLock(args.session):
+        data = load_session(args.session)
+        key = (norm(rec["query"]), norm(rec["source"]), norm(rec["excerpt"]))
+        for old in data["searches"]:
+            if isinstance(old, dict) and (norm(old.get("query", "")),
+                                          norm(old.get("source", "")),
+                                          norm(old.get("excerpt", ""))) == key:
+                print(f"duplicate 已有相同记录，不重复计数 (共 {len(valid_records(data['searches']))} 条)")
+                return 0
+        data["searches"].append(rec)
+        data["status"] = "open"   # 新增记录后旧 PASS 作废，须重新 check
+        save_session(data, args.session)
+        print(f"logged 共 {len(valid_records(data['searches']))} 条有效搜索记录")
+        return 0
 
 
 def run_check(question, searches):
@@ -178,23 +226,29 @@ def run_check(question, searches):
 
 
 def cmd_check(args):
+    session_path(args.session)
+    with SessionLock(args.session):
+        return _cmd_check_locked(args)
+
+
+def _cmd_check_locked(args):
     data = load_session(args.session)
     passed, n, reasons = run_check(data["question"], data["searches"])
-    data["status"] = "checked_pass" if passed else "checked_fail"
-    data["checked_at"] = now_iso()
-    save_session(data)
-    audit_append({"ts": now_iso(), "session": data["id"],
+    audit_append({"ts": now_iso(), "session": args.session,
                   "question_sha256": hashlib.sha256(
                       data["question"].encode()).hexdigest(),
                   "valid_searches": n,
                   "result": "PASS" if passed else "FAIL",
                   "reasons": reasons})
+    data["status"] = "checked_pass" if passed else "checked_fail"
+    data["checked_at"] = now_iso()
+    save_session(data, args.session)
     if passed:
-        print(f"PASS session={data['id']} 有效搜索记录 {n} 条，可答题/汇报")
+        print(f"PASS session={args.session} 有效搜索记录 {n} 条，可答题/汇报")
         for r in valid_records(data["searches"]):
             print(f"  query={esc(r['query'])} source={esc(r['source'])}")
         return 0
-    print(f"FAIL session={data['id']} 拒绝放行: " + "; ".join(reasons),
+    print(f"FAIL session={args.session} 拒绝放行: " + "; ".join(reasons),
           file=sys.stderr)
     return 1
 
@@ -220,15 +274,20 @@ def cmd_check_file(args):
         searches = it.get("searches")
         if not isinstance(searches, list):
             searches = []
-        passed, n, reasons = run_check(it.get("question", ""), searches)
+        question = it.get("question", "")
+        if not isinstance(question, str):
+            question = ""
+            passed, n, reasons = False, len(valid_records(searches)), ["question 不是字符串"]
+        else:
+            passed, n, reasons = run_check(question, searches)
         tag = "PASS" if passed else "FAIL"
-        print(f"{tag} [{i}] question={esc(it.get('question', ''))} "
+        print(f"{tag} [{i}] question={esc(question)} "
               f"有效搜索记录 {n} 条" +
               ("" if passed else ": " + "; ".join(reasons)))
         all_pass = all_pass and passed
         audit_append({"ts": now_iso(), "session": f"file:{os.path.basename(args.file)}[{i}]",
                       "question_sha256": hashlib.sha256(
-                          str(it.get("question", "")).encode()).hexdigest(),
+                          question.encode()).hexdigest(),
                       "valid_searches": n, "result": tag, "reasons": reasons})
     return 0 if all_pass else 1
 
@@ -249,6 +308,9 @@ def cmd_audit(args):
                 try:
                     e = json.loads(line)
                 except ValueError:
+                    print(f"BADLINE {esc(line[:120])}")
+                    continue
+                if not isinstance(e, dict):
                     print(f"BADLINE {esc(line[:120])}")
                     continue
                 n += 1

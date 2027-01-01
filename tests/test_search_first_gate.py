@@ -89,6 +89,63 @@ def main():
         check("audit 列出存档含 FAIL 计数", code == 0 and "FAIL" in out
               and "共" in out, out)
 
+
+        # must-fix 2: 同秒同题 ask 两次 id 不同
+        _, o1 = run(env, "ask", "same q")
+        _, o2 = run(env, "ask", "same q")
+        s1 = o1.split("session=")[1].split()[0]
+        s2 = o2.split("session=")[1].split()[0]
+        check("同秒同题 session id 不冲突", s1 != s2, f"{s1} {s2}")
+
+        # must-fix 1: 并发 log 不丢记录
+        procs = [subprocess.Popen(
+            [sys.executable, SCRIPT, "log", s1, "--query", f"query number {i}",
+             "--source", f"source{i}", "--excerpt", f"excerpt content number {i} here"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            for i in range(20)]
+        codes = [p.wait() for p in procs]
+        data = json.load(open(os.path.join(td, "log", s1 + ".json")))
+        check("并发 20 log 不丢记录", codes == [0]*20 and len(data["searches"]) == 20,
+              f"codes={codes} n={len(data['searches'])}")
+
+        # must-fix 3: 文件内 id 与文件名不一致 exit3, 不覆盖他文件
+        p2 = os.path.join(td, "log", s2 + ".json")
+        d2 = json.load(open(p2)); d2["id"] = s1
+        json.dump(d2, open(p2, "w"))
+        before = open(os.path.join(td, "log", s1 + ".json")).read()
+        code, out = run(env, "check", s2)
+        after = open(os.path.join(td, "log", s1 + ".json")).read()
+        check("id 不一致 exit3 且不覆盖他文件", code == 3 and before == after, out)
+
+        # 建议5: 零宽字符/纯标点凑数拒绝
+        code, out = run(env, "log", s1, "--query", "q", "--source", "s",
+                        "--excerpt", "\u200b"*8)
+        check("零宽字符摘录拒绝", code == 1, out)
+        code, out = run(env, "log", s1, "--query", "q", "--source", "s",
+                        "--excerpt", "........")
+        check("纯标点摘录拒绝", code == 1, out)
+        code, out = run(env, "log", s1, "--query", "aaaaaaaa", "--source", "none",
+                        "--excerpt", "aaaaaaaa")
+        check("excerpt=query 拒绝", code == 1, out)
+
+        # 建议6: check-file 重复记录去重计数
+        rec = {"query": "qq", "source": "ss", "excerpt": "足够长的摘录内容啊"}
+        json.dump([{"question": "a", "searches": [rec, dict(rec)]}], open(lst, "w"))
+        code, out = run(env, "check-file", lst)
+        check("check-file 重复记录计 1 条", code == 0 and "记录 1 条" in out, out)
+
+        # 建议8: question 非字符串正常 FAIL
+        json.dump([{"question": 123, "searches": [rec]}], open(lst, "w"))
+        code, out = run(env, "check-file", lst)
+        check("question 非字符串 FAIL 非崩溃", code == 1 and "不是字符串" in out, out)
+
+        # must-fix 4: audit 非对象行 BADLINE 后继续
+        with open(os.path.join(td, "log", "audit.jsonl"), "a") as f:
+            f.write("5\n[]\n\"x\"\n")
+        code, out = run(env, "audit")
+        check("audit 坏行 BADLINE 不崩", code == 0 and out.count("BADLINE") >= 3
+              and "共" in out, out)
+
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

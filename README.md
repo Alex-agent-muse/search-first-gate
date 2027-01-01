@@ -22,7 +22,10 @@ search-first-gate check-file questions.json
 
 规则：
 - 记录三字段 query/source/excerpt 缺一不可；excerpt 归一化（NFKC+空白折叠）
-  后至少 8 字符，防 "ok" 凑数。完全相同的记录不重复计数。
+  后至少 8 字符、至少 4 个字母数字/汉字、不得与 query 相同，零宽/控制字符
+  先剔除再计长，防凑数。完全相同的记录不重复计数（log 与 check-file 均去重）。
+- 并发安全：log/check 对 session 加 flock，load→save 全程持锁不丢记录；
+  session id 带随机后缀并 O_EXCL 创建，同秒同题不覆盖。
 - `check` 对存量记录重新校验：手工篡改/清空记录后 check 仍 FAIL。
 - PASS 后再 `log` 新记录，状态回 `open`，须重新 check（旧 PASS 作废）。
 - 状态与审计默认存 `~/workspace/search-first-gate-log/`
