@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""search-first-gate: 先自己查，再答题/汇报。
+
+登记问题 -> 记录至少一次搜索/查源动作 (query + source + excerpt)
+-> check 无记录 FAIL 拒绝放行，有记录 PASS 并存档审计日志。
+
+诚实边界: 本工具无法强制 agent 调用它，也无法证明搜索真的发生过；
+它保证的是「没有搜索记录就过不了 check」，且每次 check 都留痕可审计。
+摘录是否真的支持结论，请配合 verify-gate 核实。
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import unicodedata
+from datetime import datetime
+
+MIN_EXCERPT = 8          # 归一化后摘录最少字符，防 "ok" 凑数
+SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def state_dir():
+    d = os.environ.get("SEARCH_FIRST_GATE_DIR") or os.path.expanduser(
+        "~/workspace/search-first-gate-log")
+    return d
+
+
+def now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def norm(s):
+    return " ".join(unicodedata.normalize("NFKC", s or "").split())
+
+
+def esc(s):
+    return repr(s)
+
+
+class GateError(Exception):
+    """输入/环境错误 -> 退出码 3。"""
+
+
+def ensure_dir(d):
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError as e:
+        raise GateError(f"状态目录建不了: {d} ({e})")
+
+
+def session_path(sid):
+    if not SESSION_RE.match(sid or "") or ".." in sid:
+        raise GateError(f"非法 session id: {esc(sid)}")
+    return os.path.join(state_dir(), sid + ".json")
+
+
+def atomic_write(path, text):
+    d = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise GateError(f"写入失败: {path} ({e})")
+
+
+def load_session(sid):
+    p = session_path(sid)
+    if not os.path.isfile(p):
+        raise GateError(f"session 不存在: {esc(sid)}（先 ask 登记问题）")
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise GateError(f"session 文件损坏: {p} ({e})")
+    if not isinstance(data, dict) or not isinstance(data.get("question"), str) \
+            or not isinstance(data.get("searches"), list):
+        raise GateError(f"session 结构错误: {p}")
+    return data
+
+
+def save_session(data):
+    atomic_write(session_path(data["id"]),
+                 json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def validate_record(rec):
+    """返回错误原因或 None。check 时对存量记录重验，防篡改凑数。"""
+    if not isinstance(rec, dict):
+        return "记录不是对象"
+    for k in ("query", "source", "excerpt"):
+        if not isinstance(rec.get(k), str) or not norm(rec[k]):
+            return f"{k} 为空"
+    if len(norm(rec["excerpt"])) < MIN_EXCERPT:
+        return f"excerpt 归一化后不足 {MIN_EXCERPT} 字符"
+    return None
+
+
+def valid_records(searches):
+    return [r for r in searches if validate_record(r) is None]
+
+
+def audit_append(entry):
+    d = state_dir()
+    ensure_dir(d)
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    try:
+        with open(os.path.join(d, "audit.jsonl"), "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError as e:
+        raise GateError(f"审计日志写入失败: {e}")
+
+
+def cmd_ask(args):
+    q = norm(args.question)
+    if not q:
+        print("FAIL 问题为空，不登记", file=sys.stderr)
+        return 1
+    label = args.label or "q"
+    if not LABEL_RE.match(label):
+        raise GateError(f"label 只允许 [A-Za-z0-9._-]: {esc(label)}")
+    ensure_dir(state_dir())
+    ts = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+    digest = hashlib.sha256((q + now_iso()).encode()).hexdigest()[:8]
+    sid = f"{ts}-{label}-{digest}"
+    data = {"id": sid, "question": args.question, "label": label,
+            "created_at": now_iso(), "status": "open", "searches": []}
+    save_session(data)
+    print(f"session={sid}")
+    print(f"question={esc(args.question)}")
+    print("下一步: 先自己搜索/查源，再 log 记录，最后 check 放行。")
+    return 0
+
+
+def cmd_log(args):
+    data = load_session(args.session)
+    rec = {"query": args.query, "source": args.source,
+           "excerpt": args.excerpt, "logged_at": now_iso()}
+    err = validate_record(rec)
+    if err:
+        print(f"FAIL 记录不合规: {err}，未登记", file=sys.stderr)
+        return 1
+    key = (norm(rec["query"]), norm(rec["source"]), norm(rec["excerpt"]))
+    for old in data["searches"]:
+        if isinstance(old, dict) and (norm(old.get("query", "")),
+                                      norm(old.get("source", "")),
+                                      norm(old.get("excerpt", ""))) == key:
+            print(f"duplicate 已有相同记录，不重复计数 (共 {len(valid_records(data['searches']))} 条)")
+            return 0
+    data["searches"].append(rec)
+    data["status"] = "open"   # 新增记录后旧 PASS 作废，须重新 check
+    save_session(data)
+    print(f"logged 共 {len(valid_records(data['searches']))} 条有效搜索记录")
+    return 0
+
+
+def run_check(question, searches):
+    """返回 (passed, valid_count, reasons)。"""
+    valid = valid_records(searches)
+    reasons = []
+    if not norm(question):
+        reasons.append("问题为空")
+    if not searches:
+        reasons.append("没有任何搜索/查源记录：先自己查，不许把工作推回给用户")
+    elif not valid:
+        reasons.append("有记录但全部不合规: " +
+                       "; ".join(validate_record(r) for r in searches))
+    return (not reasons), len(valid), reasons
+
+
+def cmd_check(args):
+    data = load_session(args.session)
+    passed, n, reasons = run_check(data["question"], data["searches"])
+    data["status"] = "checked_pass" if passed else "checked_fail"
+    data["checked_at"] = now_iso()
+    save_session(data)
+    audit_append({"ts": now_iso(), "session": data["id"],
+                  "question_sha256": hashlib.sha256(
+                      data["question"].encode()).hexdigest(),
+                  "valid_searches": n,
+                  "result": "PASS" if passed else "FAIL",
+                  "reasons": reasons})
+    if passed:
+        print(f"PASS session={data['id']} 有效搜索记录 {n} 条，可答题/汇报")
+        for r in valid_records(data["searches"]):
+            print(f"  query={esc(r['query'])} source={esc(r['source'])}")
+        return 0
+    print(f"FAIL session={data['id']} 拒绝放行: " + "; ".join(reasons),
+          file=sys.stderr)
+    return 1
+
+
+def cmd_check_file(args):
+    """无状态模式: JSON 清单 [{question, searches:[{query,source,excerpt}]}]"""
+    try:
+        with open(args.file, encoding="utf-8") as f:
+            items = json.load(f)
+    except OSError as e:
+        raise GateError(f"清单读不了: {args.file} ({e})")
+    except ValueError as e:
+        raise GateError(f"清单不是合法 JSON: {e}")
+    if not isinstance(items, list) or not items:
+        print("FAIL 清单为空或不是数组", file=sys.stderr)
+        return 1
+    all_pass = True
+    for i, it in enumerate(items):
+        if not isinstance(it, dict):
+            print(f"FAIL [{i}] 不是对象", file=sys.stderr)
+            all_pass = False
+            continue
+        searches = it.get("searches")
+        if not isinstance(searches, list):
+            searches = []
+        passed, n, reasons = run_check(it.get("question", ""), searches)
+        tag = "PASS" if passed else "FAIL"
+        print(f"{tag} [{i}] question={esc(it.get('question', ''))} "
+              f"有效搜索记录 {n} 条" +
+              ("" if passed else ": " + "; ".join(reasons)))
+        all_pass = all_pass and passed
+        audit_append({"ts": now_iso(), "session": f"file:{os.path.basename(args.file)}[{i}]",
+                      "question_sha256": hashlib.sha256(
+                          str(it.get("question", "")).encode()).hexdigest(),
+                      "valid_searches": n, "result": tag, "reasons": reasons})
+    return 0 if all_pass else 1
+
+
+def cmd_audit(args):
+    d = state_dir()
+    path = os.path.join(d, "audit.jsonl")
+    if not os.path.isfile(path):
+        print(f"无审计记录 ({path} 不存在)")
+        return 0
+    n = fails = 0
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    print(f"BADLINE {esc(line[:120])}")
+                    continue
+                n += 1
+                if e.get("result") != "PASS":
+                    fails += 1
+                print(f"{e.get('ts')} {e.get('result')} "
+                      f"searches={e.get('valid_searches')} "
+                      f"session={esc(str(e.get('session')))}")
+    except OSError as e:
+        raise GateError(f"审计日志读不了: {e}")
+    print(f"共 {n} 次 check，其中 FAIL {fails} 次。存档是留痕，不是防篡改。")
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        prog="search-first-gate",
+        description="先自己查再答: 无搜索记录 check FAIL 拒绝放行。")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("ask", help="登记问题，开 session")
+    a.add_argument("question")
+    a.add_argument("--label", default="q")
+    a.set_defaults(fn=cmd_ask)
+    lg = sub.add_parser("log", help="记录一次搜索/查源动作")
+    lg.add_argument("session")
+    lg.add_argument("--query", required=True)
+    lg.add_argument("--source", required=True)
+    lg.add_argument("--excerpt", required=True)
+    lg.set_defaults(fn=cmd_log)
+    c = sub.add_parser("check", help="放行检查并存档审计")
+    c.add_argument("session")
+    c.set_defaults(fn=cmd_check)
+    cf = sub.add_parser("check-file", help="清单模式检查")
+    cf.add_argument("file")
+    cf.set_defaults(fn=cmd_check_file)
+    au = sub.add_parser("audit", help="列出全部 check 存档")
+    au.set_defaults(fn=cmd_audit)
+    args = p.parse_args(argv)
+    try:
+        return args.fn(args)
+    except GateError as e:
+        print(f"ERROR {e}", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(3)
+    except Exception as e:  # 最外层兜底，不打印 traceback
+        print(f"ERROR 未预期异常: {type(e).__name__}: {e}", file=sys.stderr)
+        sys.exit(3)
