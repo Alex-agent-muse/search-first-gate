@@ -20,6 +20,13 @@ search-first-gate check-file questions.json
 # [{"question":"...","searches":[{"query":"...","source":"...","excerpt":"..."}]}]
 ```
 
+渠道规则：用户点名平台时，别的渠道代替不了。
+`ask "小红书看看埃及电话卡"` 自动识别 required channel=xiaohongshu
+（也认微信→wechat、邮箱/邮件→email），或显式声明
+`ask "..." --channel xiaohongshu`（可重复/逗号分隔）。
+`log ... --channel xiaohongshu` 记录实际渠道；`check` 时 required
+channel 未被有效记录覆盖则 FAIL。无声明、问题未点名平台时行为不变。
+
 规则：
 - 记录三字段 query/source/excerpt 缺一不可；excerpt 归一化（NFKC+空白折叠）
   后至少 8 字符、至少 4 个字母数字/汉字、不得与 query 相同，零宽/控制字符

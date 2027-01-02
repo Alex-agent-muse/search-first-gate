@@ -23,6 +23,56 @@ from datetime import datetime
 MIN_EXCERPT = 8          # 归一化后摘录最少字符，防 "ok" 凑数
 SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 LABEL_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+CHANNEL_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+# 点名平台 -> 规范渠道名。用户说「小红书看看」时，网页搜索不算数，
+# 必须有一条 channel=xiaohongshu 的 log 记录才放行。
+CHANNEL_ALIASES = {
+    "xiaohongshu": ("小红书", "xiaohongshu", "rednote"),
+    "wechat": ("微信", "wechat"),
+    "email": ("邮箱", "邮件", "email", "gmail", "outlook"),
+    "web": ("网页搜索", "web search", "websearch"),
+}
+_ALIAS_TO_CHANNEL = {a.lower(): c for c, aliases in CHANNEL_ALIASES.items()
+                     for a in aliases}
+
+
+def normalize_channel(raw):
+    """渠道名归一化：别名/中文名 -> 规范名；未知但合法的名字原样小写保留。"""
+    if not isinstance(raw, str):
+        return None
+    s = norm(raw).lower()
+    if not s:
+        return None
+    if s in _ALIAS_TO_CHANNEL:
+        return _ALIAS_TO_CHANNEL[s]
+    return s if CHANNEL_RE.fullmatch(s) else None
+
+
+def detect_channels(question):
+    """从问题文本识别点名平台，返回规范渠道名列表（去重保序）。"""
+    q = norm(question).lower()
+    out = []
+    for channel, aliases in CHANNEL_ALIASES.items():
+        if channel == "web":
+            continue  # 网页搜索是默认渠道，不因提及而强制
+        if any(a.lower() in q for a in aliases) and channel not in out:
+            out.append(channel)
+    return out
+
+
+def parse_channels(values):
+    """--channel 可重复、可逗号分隔；非法渠道名报错。"""
+    out = []
+    for v in values or []:
+        for part in str(v).split(","):
+            if not norm(part):
+                continue
+            c = normalize_channel(part)
+            if c is None:
+                raise GateError(f"非法 channel: {esc(part)}")
+            if c not in out:
+                out.append(c)
+    return out
 
 
 def state_dir():
@@ -115,6 +165,9 @@ def validate_record(rec):
         return "excerpt 字母数字/汉字不足 4 个（疑似凑数）"
     if ex == norm(rec["query"]):
         return "excerpt 与 query 相同（疑似凑数）"
+    if "channel" in rec and rec["channel"] is not None \
+            and normalize_channel(rec["channel"]) is None:
+        return "channel 非法"
     return None
 
 
@@ -123,7 +176,8 @@ def valid_records(searches):
     for r in searches:
         if validate_record(r) is not None:
             continue
-        key = (norm(r["query"]), norm(r["source"]), norm(r["excerpt"]))
+        key = (norm(r["query"]), norm(r["source"]), norm(r["excerpt"]),
+               normalize_channel(r.get("channel")))
         if key not in seen:
             seen.add(key)
             out.append(r)
@@ -164,11 +218,16 @@ def cmd_ask(args):
     label = args.label or "q"
     if not LABEL_RE.fullmatch(label):
         raise GateError(f"label 只允许 [A-Za-z0-9._-]: {esc(label)}")
+    required = parse_channels(getattr(args, "channel", None))
+    for c in detect_channels(args.question):
+        if c not in required:
+            required.append(c)
     ensure_dir(state_dir())
     ts = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
     for _ in range(10):  # 随机后缀 + O_EXCL，防同秒同题覆盖
         sid = f"{ts}-{label}-{secrets.token_hex(4)}"
         data = {"id": sid, "question": args.question, "label": label,
+                "required_channels": required,
                 "created_at": now_iso(), "status": "open", "searches": []}
         try:
             fd = os.open(session_path(sid), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -183,13 +242,21 @@ def cmd_ask(args):
         raise GateError("session id 反复冲突，创建失败")
     print(f"session={sid}")
     print(f"question={esc(args.question)}")
+    if required:
+        print(f"required_channels={','.join(required)}"
+              "（log 必须带 --channel 覆盖这些渠道，网页搜索代替不了）")
     print("下一步: 先自己搜索/查源，再 log 记录，最后 check 放行。")
     return 0
 
 
 def cmd_log(args):
+    channel = normalize_channel(getattr(args, "channel", None))
+    if getattr(args, "channel", None) and channel is None:
+        print(f"FAIL channel 非法: {esc(args.channel)}，未登记", file=sys.stderr)
+        return 1
     rec = {"query": args.query, "source": args.source,
-           "excerpt": args.excerpt, "logged_at": now_iso()}
+           "excerpt": args.excerpt, "channel": channel,
+           "logged_at": now_iso()}
     err = validate_record(rec)
     if err:
         print(f"FAIL 记录不合规: {err}，未登记", file=sys.stderr)
@@ -197,11 +264,13 @@ def cmd_log(args):
     session_path(args.session)  # 先校验 id 合法再建锁文件
     with SessionLock(args.session):
         data = load_session(args.session)
-        key = (norm(rec["query"]), norm(rec["source"]), norm(rec["excerpt"]))
+        key = (norm(rec["query"]), norm(rec["source"]), norm(rec["excerpt"]),
+               rec["channel"])
         for old in data["searches"]:
             if isinstance(old, dict) and (norm(old.get("query", "")),
                                           norm(old.get("source", "")),
-                                          norm(old.get("excerpt", ""))) == key:
+                                          norm(old.get("excerpt", "")),
+                                          normalize_channel(old.get("channel"))) == key:
                 print(f"duplicate 已有相同记录，不重复计数 (共 {len(valid_records(data['searches']))} 条)")
                 return 0
         data["searches"].append(rec)
@@ -211,7 +280,7 @@ def cmd_log(args):
         return 0
 
 
-def run_check(question, searches):
+def run_check(question, searches, required_channels=None):
     """返回 (passed, valid_count, reasons)。"""
     valid = valid_records(searches)
     reasons = []
@@ -222,6 +291,19 @@ def run_check(question, searches):
     elif not valid:
         reasons.append("有记录但全部不合规: " +
                        "; ".join(validate_record(r) for r in searches))
+    required = []
+    for c in required_channels or []:
+        nc = normalize_channel(c)
+        if nc and nc not in required:
+            required.append(nc)
+    if required:
+        covered = {normalize_channel(r.get("channel")) for r in valid}
+        missing = [c for c in required if c not in covered]
+        if missing:
+            reasons.append(
+                "点名渠道未查: " + ",".join(missing) +
+                "（log 须带 --channel 记录该渠道实际查询，"
+                "其他渠道/网页搜索代替不了）")
     return (not reasons), len(valid), reasons
 
 
@@ -233,10 +315,14 @@ def cmd_check(args):
 
 def _cmd_check_locked(args):
     data = load_session(args.session)
-    passed, n, reasons = run_check(data["question"], data["searches"])
+    required = data.get("required_channels")
+    if not isinstance(required, list):
+        required = detect_channels(data["question"])
+    passed, n, reasons = run_check(data["question"], data["searches"], required)
     audit_append({"ts": now_iso(), "session": args.session,
                   "question_sha256": hashlib.sha256(
                       data["question"].encode()).hexdigest(),
+                  "required_channels": required,
                   "valid_searches": n,
                   "result": "PASS" if passed else "FAIL",
                   "reasons": reasons})
@@ -279,7 +365,15 @@ def cmd_check_file(args):
             question = ""
             passed, n, reasons = False, len(valid_records(searches)), ["question 不是字符串"]
         else:
-            passed, n, reasons = run_check(question, searches)
+            req = it.get("required_channels") or it.get("channel") or []
+            if isinstance(req, str):
+                req = [req]
+            if not isinstance(req, list):
+                req = []
+            for c in detect_channels(question):
+                if c not in req:
+                    req.append(c)
+            passed, n, reasons = run_check(question, searches, req)
         tag = "PASS" if passed else "FAIL"
         print(f"{tag} [{i}] question={esc(question)} "
               f"有效搜索记录 {n} 条" +
@@ -333,12 +427,17 @@ def main(argv=None):
     a = sub.add_parser("ask", help="登记问题，开 session")
     a.add_argument("question")
     a.add_argument("--label", default="q")
+    a.add_argument("--channel", action="append", default=[],
+                   help="声明必须查的渠道，可重复/逗号分隔，如 xiaohongshu；"
+                        "问题文本点名小红书/微信/邮箱时自动识别")
     a.set_defaults(fn=cmd_ask)
     lg = sub.add_parser("log", help="记录一次搜索/查源动作")
     lg.add_argument("session")
     lg.add_argument("--query", required=True)
     lg.add_argument("--source", required=True)
     lg.add_argument("--excerpt", required=True)
+    lg.add_argument("--channel", default=None,
+                    help="实际查询渠道，如 xiaohongshu/wechat/email/web")
     lg.set_defaults(fn=cmd_log)
     c = sub.add_parser("check", help="放行检查并存档审计")
     c.add_argument("session")

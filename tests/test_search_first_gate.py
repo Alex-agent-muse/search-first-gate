@@ -146,6 +146,43 @@ def main():
         check("audit 坏行 BADLINE 不崩", code == 0 and out.count("BADLINE") >= 3
               and "共" in out, out)
 
+        # 渠道规则: 声明小红书但只 log 网页搜索 -> FAIL
+        code, out = run(env, "ask", "埃及电话卡", "--channel", "xiaohongshu")
+        csid = out.split("session=")[1].split()[0]
+        check("ask 声明渠道", code == 0 and "required_channels=xiaohongshu" in out, out)
+        run(env, "log", csid, "--query", "埃及电话卡", "--source", "web search",
+            "--excerpt", "网页搜索结果摘录内容啊", "--channel", "web")
+        code, out = run(env, "check", csid)
+        check("只查网页代替小红书 FAIL", code == 1 and "点名渠道未查" in out, out)
+        run(env, "log", csid, "--query", "埃及电话卡", "--source", "小红书帖子",
+            "--excerpt", "小红书帖子摘录内容啊", "--channel", "小红书")
+        code, out = run(env, "check", csid)
+        check("log 小红书渠道 PASS", code == 0 and "PASS" in out, out)
+
+        # 问题文本点名平台自动识别
+        code, out = run(env, "ask", "小红书看看埃及电话卡")
+        asid = out.split("session=")[1].split()[0]
+        check("问题点名小红书自动识别", "required_channels=xiaohongshu" in out, out)
+        run(env, "log", asid, "--query", "q", "--source", "s",
+            "--excerpt", "足够长的摘录内容啊")
+        code, out = run(env, "check", asid)
+        check("自动识别未带渠道 log FAIL", code == 1, out)
+
+        # 无声明无点名: 原行为不变
+        code, out = run(env, "ask", "普通问题查一下")
+        nsid = out.split("session=")[1].split()[0]
+        run(env, "log", nsid, "--query", "q", "--source", "s",
+            "--excerpt", "足够长的摘录内容啊")
+        code, out = run(env, "check", nsid)
+        check("无渠道声明原行为 PASS", code == 0, out)
+
+        # check-file 渠道
+        json.dump([{"question": "小红书看看", "searches": [
+            {"query": "q", "source": "s", "excerpt": "足够长的摘录内容啊",
+             "channel": "web"}]}], open(lst, "w"))
+        code, out = run(env, "check-file", lst)
+        check("check-file 点名渠道未覆盖 FAIL", code == 1, out)
+
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 
